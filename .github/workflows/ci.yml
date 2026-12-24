@@ -1,0 +1,175 @@
+# Builds and tests this repository on its own, as a clone of it builds: the plugin and the version catalog come from
+# maven.xali.host, and so does every Xali library (the versions the catalog pins). Nothing here needs another repository.
+# The workspace (Xalitoria/xali-craft) builds the repositories together at their newest commits; that is its own workflow.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    outputs:
+      jars: ${{ steps.jar-list.outputs.jars }}
+      version: ${{ steps.jar-list.outputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # No public repository has the DiscordSRV API, and only XaliChat compiles against it.
+      - name: Install the DiscordSRV API
+        if: ${{ github.event.repository.name == 'xali-chat' }}
+        run: |
+          git clone --depth 1 https://github.com/DiscordSRV/Ascension.git "$RUNNER_TEMP/ascension"
+          cd "$RUNNER_TEMP/ascension"
+          ./gradlew :api:publishToMavenLocal --console=plain
+
+      - name: Build and test
+        run: ./gradlew build --console=plain
+
+      - name: List built JARs
+        id: jar-list
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import re
+          from pathlib import Path
+
+          jars = sorted(str(path) for path in Path(".").glob("**/build/libs/*.jar"))
+          if not jars:
+              raise SystemExit("No build JARs were produced")
+          print(f"jars={json.dumps(jars)}")
+          build_script = Path("build.gradle.kts")
+          if build_script.is_file():
+              match = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"\s*$', build_script.read_text())
+              if match:
+                  print(f"version={match.group(1)}")
+          PY
+
+      - name: Stage JARs for individual uploads
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-build-jars-${{ github.run_id }}
+          path: '**/build/libs/*.jar'
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload resource pack archives
+        if: ${{ github.event.repository.name == 'xali-friends' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: xali-friends-packs-${{ github.sha }}
+          path: '**/build/libs/friends-packs/*'
+          if-no-files-found: error
+          retention-days: 90
+
+  publish-release:
+    if: ${{ github.event.repository.name == 'xali-chat' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-build-jars-${{ github.run_id }}
+          path: staging
+
+      - name: Prepare release assets
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          version = os.environ.get("VERSION", "").strip()
+          if not version:
+              raise SystemExit("Could not read the project version from build.gradle.kts")
+          assets = Path("release-assets")
+          assets.mkdir()
+          jars = sorted(Path("staging").rglob("*.jar"))
+          if not jars:
+              raise SystemExit("No JARs were found for the release")
+          names = [jar.name for jar in jars]
+          if len(names) != len(set(names)):
+              raise SystemExit("Release JAR filenames are not unique")
+          for jar in jars:
+              shutil.copy2(jar, assets / jar.name)
+          print(f"Prepared {len(jars)} JARs for {version}")
+          PY
+
+      - name: Create versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; leaving it unchanged."
+            exit 0
+          fi
+          gh release create "$VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --generate-notes \
+            release-assets/*.jar
+
+  publish-jars:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        jar: ${{ fromJSON(needs.build.outputs.jars) }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-build-jars-${{ github.run_id }}
+          path: staging
+
+      - name: Upload individual JAR
+        uses: actions/upload-artifact@v7
+        with:
+          path: staging/${{ matrix.jar }}
+          archive: false
+          if-no-files-found: error
+
+  cleanup:
+    if: ${{ always() && needs.build.result == 'success' && needs.publish-jars.result == 'success' && (needs.publish-release.result == 'success' || needs.publish-release.result == 'skipped') && github.event_name != 'pull_request' }}
+    needs: [build, publish-jars, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete temporary JAR bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ github.event.repository.name }}-build-jars-${{ github.run_id }}
+        run: |
+          artifact_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq ".artifacts[] | select(.name == \"$ARTIFACT_NAME\") | .id")
+          if [ -z "$artifact_id" ]; then
+            echo "Temporary build artifact was not found" >&2
+            exit 1
+          fi
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null
